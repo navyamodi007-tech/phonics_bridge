@@ -8,7 +8,8 @@ import * as sdk from 'microsoft-cognitiveservices-speech-sdk';
 import cron from 'node-cron'
 import nodemailer from "nodemailer";
 import fs from 'fs';
-import Groq from "groq-sdk";
+import Anthropic from "@anthropic-ai/sdk";
+import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import multer from "multer";
 import dotenv from 'dotenv';
 import path from 'path';
@@ -20,7 +21,23 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.resolve(__dirname, '.env') });
 dotenv.config({ path: path.resolve(__dirname, '../.env') });
 dotenv.config();
-const client = new Groq({apiKey: process.env.GROQ_API_KEY})
+// ── Anthropic (Claude) client ───────────────────────────────────────────────
+// Every LLM call in this service goes through the Anthropic Messages API.
+const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+// Claude Sonnet 5.5. Written without a date suffix: the bare id is the model.
+const LLM_MODEL = "claude-sonnet-5-5";
+// Server-side fallback: when a safety classifier declines a request, the API
+// retries it on the previous Sonnet inside the same call instead of handing the
+// student an empty response. `fallbacks: "default"` routes by refusal category,
+// so there is no model list to maintain here.
+const LLM_FALLBACK_BETAS: ["server-side-fallback-2026-07-01"] = [
+  "server-side-fallback-2026-07-01",
+];
+// Sonnet 5.5 runs adaptive thinking; `effort` is how thinking depth is
+// controlled (temperature / top_p are rejected on this model). Everything this
+// service asks for is chat, short-form generation or extraction, which the
+// migration guide puts at `low`.
+const LLM_EFFORT = "low" as const;
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
 const prisma = new PrismaClient({ adapter });
 const app = express();
@@ -54,6 +71,90 @@ const upload = multer({ storage });
 
 app.use(cors())
 app.use(express.json())
+
+// ── Rate limiting for the LLM-backed routes ─────────────────────────────────
+// Each of these routes spends Anthropic tokens and counts against this
+// account's per-minute Claude Sonnet 5.5 limits, so a single client cannot be
+// allowed to drive them in a loop. Buckets are per student/teacher id, falling
+// back to the caller's IP when no id is supplied.
+//
+// NOTE: when this server runs behind a reverse proxy or load balancer, add
+// `app.set("trust proxy", 1)` here, otherwise every IP-keyed caller shares the
+// proxy's address and lands in one bucket.
+
+// Prefer the account id so one user on a shared network cannot exhaust another
+// user's quota. The pronunciation route sends ids as headers, /chat and
+// /generate-sentence in the JSON body, the report routes in body or query.
+function llmRateKey(req: Request): string {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const query = (req.query ?? {}) as Record<string, unknown>;
+  const candidates = [
+    req.header("studentId"),
+    req.header("userId"),
+    body.studentId,
+    body.userId,
+    query.studentId,
+    query.userId,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() !== "") {
+      return `id:${candidate.trim()}`;
+    }
+  }
+  // ipKeyGenerator masks IPv6 down to a /56 so a single client cannot rotate
+  // through its own address range to get a fresh bucket for every request.
+  return ipKeyGenerator(req.ip ?? "unknown");
+}
+
+function llmRateLimiter(windowMs: number, limit: number, retryHint: string) {
+  return rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator: llmRateKey,
+    handler: (req, res) => {
+      res.status(429).json({
+        msg: `Too many requests. ${retryHint}`,
+        retryAfterSeconds: Math.ceil(windowMs / 1000),
+      });
+    },
+  });
+}
+
+// Paragraph generation: a long generation per call, and the student reads each
+// set aloud before needing another.
+const generateSentenceLimiter = llmRateLimiter(
+  60 * 1000,
+  8,
+  "Please wait a moment before generating new paragraphs.",
+);
+// Pronunciation assessment: one call per recording, so the cap tracks how fast
+// a student can realistically read and submit.
+const pronunciationLimiter = llmRateLimiter(
+  60 * 1000,
+  15,
+  "Please wait a moment before submitting another recording.",
+);
+// Coach chat: interactive, so the window is short and the cap higher.
+const chatLimiter = llmRateLimiter(
+  60 * 1000,
+  20,
+  "Please wait a moment before sending another message.",
+);
+// Report generation fans out over every difficult word for a teacher's whole
+// class and then sends email, so it is capped per hour.
+const reportLimiter = llmRateLimiter(
+  60 * 60 * 1000,
+  5,
+  "Please wait before requesting another report.",
+);
+// The manual all-schools trigger is the most expensive route in the service.
+const bulkReportLimiter = llmRateLimiter(
+  60 * 60 * 1000,
+  2,
+  "Weekly reports can only be triggered a couple of times per hour.",
+);
 
 // ── Google Translate TTS Proxy ──────────────────────────────────────────────
 // Proxies Google Translate's TTS endpoint so the browser receives the exact
@@ -275,6 +376,45 @@ app.get('/teacher-students', async (req: Request, res: Response): Promise<any> =
 //three practice sets 
 //user-likely paragrpah generation()
 //empty text box (by default a text)
+// Structured-output schema for the paragraph generator. Replaces Groq's
+// `response_format: {type: "json_object"}`: the API now constrains generation to
+// this shape, so the client can parse the stream without defensive repair.
+const FOCUS_WORDS_SCHEMA = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      word: { type: "string" },
+      phoneme: { type: "string" },
+      hindi: { type: "string" },
+      sounds_like: { type: "string" },
+    },
+    required: ["word", "phoneme", "hindi", "sounds_like"],
+    additionalProperties: false,
+  },
+} as const;
+
+const PARAGRAPH_SCHEMA = {
+  type: "object",
+  properties: {
+    text1: { type: "string" },
+    focus_words_1: FOCUS_WORDS_SCHEMA,
+    text2: { type: "string" },
+    focus_words_2: FOCUS_WORDS_SCHEMA,
+    text3: { type: "string" },
+    focus_words_3: FOCUS_WORDS_SCHEMA,
+  },
+  required: [
+    "text1",
+    "focus_words_1",
+    "text2",
+    "focus_words_2",
+    "text3",
+    "focus_words_3",
+  ],
+  additionalProperties: false,
+} as const;
+
 function sysIns(context: string, adaptivePrompt: string) {
   const systemInstructions = `
   You are a paragraph generator for a phonics app, in which your paragraph would be read by users and the phonics would be analyzed with that voice.
@@ -305,7 +445,7 @@ function sysIns(context: string, adaptivePrompt: string) {
   return systemInstructions;
 }
 
-app.post("/generate-sentence", async (req: Request, res: Response): Promise<any> => {
+app.post("/generate-sentence", generateSentenceLimiter, async (req: Request, res: Response): Promise<any> => {
   res.setHeader("Content-Type", "text/plain");
   res.setHeader("Transfer-Encoding", "chunked");
   const { choice, userId, studentId } = req.body;
@@ -408,30 +548,47 @@ app.post("/generate-sentence", async (req: Request, res: Response): Promise<any>
   const instruction = sysIns(choice, adaptivePrompt);
   
   try {
-    const completion = await client.chat.completions.create({
-      model: "openai/gpt-oss-120b",
-      messages: [
-        {
-          role: "system",
-          content: instruction,
-        },
-      ],
-      temperature: 0.7,
+    const stream = client.beta.messages.stream({
+      model: LLM_MODEL,
+      betas: LLM_FALLBACK_BETAS,
+      fallbacks: "default",
       // Three paragraphs plus three focus_words arrays (each word carrying hindi
-      // and sounds_like) is a large JSON payload, and a reasoning model spends
-      // tokens thinking before it emits any. Too low a cap truncates the response
-      // mid-JSON, which surfaces as blank second/third paragraphs.
-      max_completion_tokens: 4000,
-      // The client parses this stream as JSON, so guarantee syntactic validity
-      // here rather than relying on the prompt alone.
-      response_format: { type: "json_object" },
-      top_p: 1,
-      stream: true,
-      stop: null,
+      // and sounds_like) is a large JSON payload, and thinking tokens count
+      // against this cap too. Too low a value truncates the response mid-JSON,
+      // which surfaces as blank second/third paragraphs.
+      max_tokens: 16000,
+      output_config: {
+        effort: LLM_EFFORT,
+        // The client parses this stream as JSON, so constrain the output to the
+        // schema rather than relying on the prompt alone.
+        format: { type: "json_schema", schema: PARAGRAPH_SCHEMA },
+      },
+      system: instruction,
+      messages: [
+        { role: "user", content: "Generate the three phonics paragraphs now." },
+      ],
     });
-    
-    for await (const chunk of completion) {
-      res.write(chunk.choices[0]?.delta?.content || "");
+
+    // Only text deltas go to the client. Under the default thinking display,
+    // thinking blocks arrive empty, and writing anything but the JSON body here
+    // would break the client's parse.
+    for await (const event of stream) {
+      if (
+        event.type === "content_block_delta" &&
+        event.delta.type === "text_delta"
+      ) {
+        res.write(event.delta.text);
+      }
+    }
+
+    const finalMessage = await stream.finalMessage();
+    if (finalMessage.stop_reason === "refusal") {
+      console.error(
+        "Paragraph generation was declined:",
+        finalMessage.stop_details,
+      );
+    } else if (finalMessage.stop_reason === "max_tokens") {
+      console.error("Paragraph generation hit max_tokens; JSON may be truncated.");
     }
   } catch (apiError) {
     console.error("LLM completion failed:", apiError);
@@ -439,7 +596,20 @@ app.post("/generate-sentence", async (req: Request, res: Response): Promise<any>
   res.end();
 });
 
-function pronounciationSysIns(azure_output:any){
+// Structured-output schema for the phonics assessment, replacing Groq's
+// prompt-only JSON contract.
+const ASSESSMENT_SCHEMA = {
+  type: "object",
+  properties: {
+    error_words: { type: "array", items: { type: "string" } },
+    error_types: { type: "array", items: { type: "string" } },
+    analysis: { type: "string" },
+  },
+  required: ["error_words", "error_types", "analysis"],
+  additionalProperties: false,
+} as const;
+
+function pronounciationSysIns(){
   const sysIns=`
   You are Phonics Bridge Engine, an AI phonics assessment system.
   You receive structured pronunciation assessment output from an upstream pronunciation service after a student reads aloud.
@@ -587,14 +757,12 @@ function pronounciationSysIns(azure_output:any){
   ❌ Stress transfer issue detected.
 
 
-  Response from pronounciation service-
-  ${azure_output}
-
+  The pronunciation service's output for this reading arrives in the user message.
   `
   return sysIns
 }
 //pronounciation-service
-app.post("/pronounciation-service",upload.single('audio'),async(req:Request,res:Response):Promise<any>=>{
+app.post("/pronounciation-service",pronunciationLimiter,upload.single('audio'),async(req:Request,res:Response):Promise<any>=>{
   const audio=req.file;
   console.log(audio)
 
@@ -642,40 +810,58 @@ app.post("/pronounciation-service",upload.single('audio'),async(req:Request,res:
     if (result.reason === sdk.ResultReason.RecognizedSpeech) {
         const pronunciationResult = sdk.PronunciationAssessmentResult.fromResult(result);
         const detailResult = pronunciationResult.detailResult as any;
-      const completion =await client.chat.completions.create({
-      model: "openai/gpt-oss-120b",
+      const azureOutput = {
+        success: true,
+        recognizedText: result.text,
+        scores: {
+          accuracy: pronunciationResult.accuracyScore,
+          fluency: pronunciationResult.fluencyScore,
+          completeness: pronunciationResult.completenessScore,
+          pronunciation: pronunciationResult.pronunciationScore,
+        },
+        words: detailResult?.Words?.map((word: any) => ({
+          word: word.Word,
+          accuracyScore: word.PronunciationAssessment?.AccuracyScore,
+          errorType: word.PronunciationAssessment?.ErrorType,
+          phonemes: word.Phonemes?.map((p: any) => ({
+            phoneme: p.Phoneme,
+            accuracyScore: p.PronunciationAssessment?.AccuracyScore,
+          })),
+        })) ?? [],
+      };
+
+      const completion = await client.beta.messages.create({
+      model: LLM_MODEL,
+      betas: LLM_FALLBACK_BETAS,
+      fallbacks: "default",
+      // Thinking tokens count against max_tokens, so this is well above the
+      // size of the JSON object itself.
+      max_tokens: 8000,
+      output_config: {
+        effort: LLM_EFFORT,
+        format: { type: "json_schema", schema: ASSESSMENT_SCHEMA },
+      },
+      system: pronounciationSysIns(),
       messages: [
         {
-          role: "system",
-          content:pronounciationSysIns({
-          success: true,
-          recognizedText: result.text,
-          scores: {
-            accuracy: pronunciationResult.accuracyScore,
-            fluency: pronunciationResult.fluencyScore,
-            completeness: pronunciationResult.completenessScore,
-            pronunciation: pronunciationResult.pronunciationScore,
-          },
-          words: detailResult?.Words?.map((word: any) => ({
-            word: word.Word,
-            accuracyScore: word.PronunciationAssessment?.AccuracyScore,
-            errorType: word.PronunciationAssessment?.ErrorType,
-            phonemes: word.Phonemes?.map((p: any) => ({
-              phoneme: p.Phoneme,
-              accuracyScore: p.PronunciationAssessment?.AccuracyScore,
-            })),
-          })) ?? [],
-        }),
+          role: "user",
+          content: JSON.stringify(azureOutput),
         },
       ],
-      temperature: 1,
-      max_completion_tokens: 2000,
-      top_p: 1,
-      stream: false,
-      stop: null,
       });
 
-      const rawContent = completion.choices[0]?.message.content || "";
+      if (completion.stop_reason === "refusal") {
+        console.error(
+          "Phonics assessment was declined:",
+          completion.stop_details,
+        );
+      }
+
+      // Read blocks by type: a response can open with a thinking block.
+      const rawContent = completion.content
+        .filter((block): block is Anthropic.Beta.BetaTextBlock => block.type === "text")
+        .map((block) => block.text)
+        .join("");
       let llmAnalysis = rawContent;
       let llmErrors = "";
       try {
@@ -1082,7 +1268,7 @@ app.get("/sessions", async (req: Request, res: Response): Promise<any> => {
   }
 });
 
-app.post("/chat", async (req: Request, res: Response): Promise<any> => {
+app.post("/chat", chatLimiter, async (req: Request, res: Response): Promise<any> => {
   const { messages, studentId, userId } = req.body;
 
   if (!messages || !Array.isArray(messages)) {
@@ -1162,29 +1348,65 @@ blank line. Use "- " bullets for any list, and **bold** only to highlight a word
 or sound being practised. Keep the whole reply under about 150 words. When you
 need to show syllable stress, write it inline like **PIC**-ture, not in a table.`;
 
-    const chatMessages = [
-      { role: "system", content: systemPrompt },
-      ...messages
-    ];
+    // The system prompt is a top-level field on the Messages API, not the first
+    // entry in the messages array. Only user/assistant turns belong there, and
+    // the first one must be a user turn.
+    const chatMessages: Anthropic.Beta.BetaMessageParam[] = (messages as any[])
+      .filter(
+        (m) =>
+          m &&
+          (m.role === "user" || m.role === "assistant") &&
+          typeof m.content === "string" &&
+          m.content.trim() !== "",
+      )
+      .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
 
-    const stream = await client.chat.completions.create({
-      model: "openai/gpt-oss-120b",
+    while (chatMessages.length > 0 && chatMessages[0]?.role !== "user") {
+      chatMessages.shift();
+    }
+
+    if (chatMessages.length === 0) {
+      return res.status(400).json({ msg: "messages must contain a user message" });
+    }
+
+    const stream = client.beta.messages.stream({
+      model: LLM_MODEL,
+      betas: LLM_FALLBACK_BETAS,
+      fallbacks: "default",
+      // Replies are capped at ~150 words by the prompt, but thinking tokens
+      // count against max_tokens as well.
+      max_tokens: 4000,
+      output_config: { effort: LLM_EFFORT },
+      system: systemPrompt,
       messages: chatMessages,
-      temperature: 0.7,
-      max_completion_tokens: 1000,
-      stream: true,
     });
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
 
-    for await (const chunk of stream) {
-      const text = chunk.choices[0]?.delta?.content || "";
-      if (text) {
-        res.write(`data: ${JSON.stringify({ text })}\n\n`);
+    // Forward text deltas only; thinking blocks are empty under the default
+    // display and are not meant for the chat window.
+    for await (const event of stream) {
+      if (
+        event.type === "content_block_delta" &&
+        event.delta.type === "text_delta" &&
+        event.delta.text
+      ) {
+        res.write(`data: ${JSON.stringify({ text: event.delta.text })}\n\n`);
       }
     }
+
+    const finalMessage = await stream.finalMessage();
+    if (finalMessage.stop_reason === "refusal") {
+      console.error("Chat reply was declined:", finalMessage.stop_details);
+      res.write(
+        `data: ${JSON.stringify({
+          text: "Sorry, I can't help with that one. Try asking me about a sound or a word you want to practise.",
+        })}\n\n`,
+      );
+    }
+
     res.write("data: [DONE]\n\n");
     res.end();
 
@@ -1204,42 +1426,69 @@ function getWeeklyPeriodLabel(now: Date): string {
   return `${startStr} – ${endStr}`;
 }
 
-// Use Groq to generate one short, practical improvement tip per difficult word.
+const WORD_TIPS_SCHEMA = {
+  type: "object",
+  properties: {
+    tips: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          word: { type: "string" },
+          tip: { type: "string" },
+        },
+        required: ["word", "tip"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["tips"],
+  additionalProperties: false,
+} as const;
+
+// Use Claude to generate one short, practical improvement tip per difficult word.
 // Returns a map of lowercased word -> tip. Never throws; returns {} on failure.
 async function getWordImprovementTips(words: string[]): Promise<Record<string, string>> {
   if (!words || words.length === 0) return {};
   try {
-    const completion = await client.chat.completions.create({
-      model: "openai/gpt-oss-120b",
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a friendly phonics coach for rural Indian primary-school teachers. " +
-            "For each English word given, write ONE short, practical tip (max 18 words) a teacher can use to help a child pronounce that exact word correctly. " +
-            "Point to the specific tricky sound(s) or syllables in that word (e.g. the 'th' in 'thirsty', silent letters, vowel blends). Keep it simple, no jargon. " +
-            "Respond ONLY with a JSON object shaped as {\"tips\": {\"word\": \"tip\", ...}}, using the exact words provided as keys.",
-        },
-        { role: "user", content: `Words: ${words.join(", ")}` },
-      ],
-      temperature: 0.5,
-      max_completion_tokens: 1200,
-      top_p: 1,
-      stream: false,
-      response_format: { type: "json_object" },
+    const completion = await client.beta.messages.create({
+      model: LLM_MODEL,
+      betas: LLM_FALLBACK_BETAS,
+      fallbacks: "default",
+      max_tokens: 8000,
+      output_config: {
+        effort: LLM_EFFORT,
+        format: { type: "json_schema", schema: WORD_TIPS_SCHEMA },
+      },
+      system:
+        "You are a friendly phonics coach for rural Indian primary-school teachers. " +
+        "For each English word given, write ONE short, practical tip (max 18 words) a teacher can use to help a child pronounce that exact word correctly. " +
+        "Point to the specific tricky sound(s) or syllables in that word (e.g. the 'th' in 'thirsty', silent letters, vowel blends). Keep it simple, no jargon. " +
+        "Return one entry per word given, using the exact word provided in the \"word\" field.",
+      messages: [{ role: "user", content: `Words: ${words.join(", ")}` }],
     });
-    const raw = completion.choices[0]?.message?.content || "{}";
+
+    if (completion.stop_reason === "refusal") {
+      console.error("Word-tip generation was declined:", completion.stop_details);
+      return {};
+    }
+
+    const raw = completion.content
+      .filter((block): block is Anthropic.Beta.BetaTextBlock => block.type === "text")
+      .map((block) => block.text)
+      .join("") || "{}";
     const parsed = JSON.parse(raw);
-    const tips = (parsed && typeof parsed.tips === "object") ? parsed.tips : parsed;
     const out: Record<string, string> = {};
-    if (tips && typeof tips === "object") {
-      for (const [k, v] of Object.entries(tips)) {
-        if (typeof v === "string") out[k.toLowerCase().trim()] = v;
+    if (Array.isArray(parsed?.tips)) {
+      for (const entry of parsed.tips) {
+        if (typeof entry?.word === "string" && typeof entry?.tip === "string") {
+          out[entry.word.toLowerCase().trim()] = entry.tip;
+        }
       }
     }
     return out;
   } catch (err) {
-    console.error("Groq word-tip generation failed:", err);
+    console.error("Claude word-tip generation failed:", err);
     return {};
   }
 }
@@ -1467,7 +1716,7 @@ async function generateAndSendWeeklyReports(): Promise<void> {
 }
 
 // Button endpoint: a teacher sends the compiled report to their principal on demand.
-app.post('/send-principal-report', async (req: Request, res: Response): Promise<any> => {
+app.post('/send-principal-report', reportLimiter, async (req: Request, res: Response): Promise<any> => {
   const userId = (req.body?.userId as string) || (req.query.userId as string);
   if (!userId) {
     return res.status(400).json({ success: false, msg: "userId is required" });
@@ -1499,7 +1748,7 @@ app.post('/send-principal-report', async (req: Request, res: Response): Promise<
 });
 
 // REST endpoint to trigger report generation for all schools manually
-app.get('/trigger-weekly-reports', async (req: Request, res: Response): Promise<any> => {
+app.get('/trigger-weekly-reports', bulkReportLimiter, async (req: Request, res: Response): Promise<any> => {
   try {
     await generateAndSendWeeklyReports();
     return res.status(200).json({ success: true, msg: "Weekly reports triggered and sent successfully." });
