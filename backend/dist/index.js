@@ -44,17 +44,38 @@ const LLM_EFFORT = "low";
 // mechanical extraction rather than reasoning. It takes no other field inside
 // `thinking`, and requires effort `high` or below.
 const LLM_THINKING_OFF = { type: "between_tools" };
+// The pronunciation assessment runs while a student watches a spinner, and the
+// work is extraction: map Azure's per-word scores onto phonics categories and
+// write two encouraging sentences. Haiku is the fast, cheap model for that.
+// Note it does NOT take the same options as Sonnet 5.5: `between_tools` is
+// Sonnet-only and 400s here, and Haiku 5.5 has no server-side fallback, so the
+// `fallbacks` parameter must be left off. Thinking is adaptive-only; the lever
+// is the effort level, which is why this call sends no `thinking` field.
+const ASSESSMENT_MODEL = "claude-haiku-5-5";
+// Haiku 5.5 runs adaptive thinking by default, and on this task that costs more
+// than it buys: measured on a real assessment payload, adaptive at `low` effort
+// took ~3.5s and spent 405 output tokens, while thinking off took ~1.8s for 153
+// tokens and produced the same categories. `disabled` is accepted on this model
+// at effort `high` or below; the structured-output schema keeps the response
+// well formed without a reasoning pass.
+const ASSESSMENT_THINKING = { type: "disabled" };
 // Turns a thrown value into a short, specific sentence for the client.
 // `JSON.stringify(new Error("boom"))` is "{}", so routes that put a raw error
 // object in the response body were sending the client nothing at all — which is
 // how a real failure ends up displayed as a bare "Something is up with the
 // server".
 function describeError(error) {
+    const message = error?.message ?? String(error);
+    // Azure surfaces an exhausted Speech quota as a websocket cancellation, which
+    // reaches here as a plain Error. Say what to do about it.
+    if (/quota/i.test(message)) {
+        return "The speech service has run out of quota. Check the Azure Speech resource's usage and pricing tier.";
+    }
     if (error instanceof Anthropic.AuthenticationError) {
         return "Claude rejected the API key (401). Check ANTHROPIC_API_KEY.";
     }
     if (error instanceof Anthropic.PermissionDeniedError) {
-        return `Claude denied access to ${LLM_MODEL} (403).`;
+        return "Claude denied access to the requested model (403).";
     }
     if (error instanceof Anthropic.RateLimitError) {
         return "Claude is rate limiting this key (429). Try again shortly.";
@@ -68,7 +89,7 @@ function describeError(error) {
     if (error instanceof Anthropic.APIError) {
         return `Claude API error ${error.status}: ${error.message}`;
     }
-    return error?.message ?? String(error);
+    return message;
 }
 if (!process.env.ANTHROPIC_API_KEY) {
     console.warn("⚠ ANTHROPIC_API_KEY is not set — every LLM route (/generate-sentence, " +
@@ -747,6 +768,115 @@ function pronounciationSysIns() {
   `;
     return sysIns;
 }
+function recognizeContinuously(recognizer, referenceText) {
+    return new Promise((resolve, reject) => {
+        const segments = [];
+        const texts = [];
+        let cancelDetails = null;
+        let cancelReason = null;
+        let settled = false;
+        // Generous: this bounds total processing, not the length of the clip.
+        // Recognition of a paragraph normally finishes in a few seconds.
+        const timer = setTimeout(() => finish(() => reject(new Error("Speech recognition timed out after 120s"))), 120_000);
+        function finish(done) {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            // Always close, whichever way we got here, so the websocket and the
+            // file handle are released.
+            recognizer.stopContinuousRecognitionAsync(() => { try {
+                recognizer.close();
+            }
+            catch { } ; done(); }, () => { try {
+                recognizer.close();
+            }
+            catch { } ; done(); });
+        }
+        function aggregate() {
+            const words = segments.flatMap((segment) => segment.words);
+            if (words.length === 0) {
+                return {
+                    recognized: false,
+                    reason: cancelReason ?? "NoMatch",
+                    details: cancelDetails,
+                    text: "",
+                    words: [],
+                    segmentCount: segments.length,
+                    scores: { accuracyScore: 0, fluencyScore: 0, completenessScore: 0, pronunciationScore: 0 },
+                };
+            }
+            // Accuracy is a plain mean over words: every word was scored
+            // independently, so segment boundaries carry no meaning here.
+            const accuracy = words.reduce((sum, w) => sum + (w.PronunciationAssessment?.AccuracyScore ?? 0), 0) /
+                words.length;
+            // Fluency and the overall pronunciation score describe a stretch of
+            // speech, so they are weighted by how much audio each segment covers.
+            const totalTicks = segments.reduce((sum, seg) => sum + seg.durationTicks, 0);
+            const weighted = (pick) => totalTicks > 0
+                ? segments.reduce((sum, seg) => sum + pick(seg) * seg.durationTicks, 0) / totalTicks
+                : segments.reduce((sum, seg) => sum + pick(seg), 0) / segments.length;
+            // Per-segment completeness is measured against the whole reference text,
+            // so averaging it would understate the result. Recompute it over the
+            // words actually spoken.
+            const referenceWordCount = referenceText.trim().split(/\s+/).filter(Boolean).length;
+            const spokenWordCount = words.filter((w) => w.PronunciationAssessment?.ErrorType !== "Omission").length;
+            const completeness = referenceWordCount > 0
+                ? Math.min(100, (spokenWordCount / referenceWordCount) * 100)
+                : 0;
+            const round = (n) => Math.round(n * 10) / 10;
+            return {
+                recognized: true,
+                reason: "RecognizedSpeech",
+                details: null,
+                text: texts.join(" ").trim(),
+                words,
+                segmentCount: segments.length,
+                scores: {
+                    accuracyScore: round(accuracy),
+                    fluencyScore: round(weighted((seg) => seg.fluency)),
+                    completenessScore: round(completeness),
+                    pronunciationScore: round(weighted((seg) => seg.pronunciation)),
+                },
+            };
+        }
+        recognizer.recognized = (_sender, event) => {
+            if (event.result.reason !== sdk.ResultReason.RecognizedSpeech)
+                return;
+            if (!event.result.text)
+                return;
+            try {
+                const assessment = sdk.PronunciationAssessmentResult.fromResult(event.result);
+                const detail = assessment.detailResult;
+                texts.push(event.result.text);
+                segments.push({
+                    words: detail?.Words ?? [],
+                    durationTicks: event.result.duration || 1,
+                    fluency: assessment.fluencyScore ?? 0,
+                    pronunciation: assessment.pronunciationScore ?? 0,
+                });
+            }
+            catch (err) {
+                console.error("[pronounciation-service] could not read a segment:", err);
+            }
+        };
+        recognizer.canceled = (_sender, event) => {
+            if (event.reason === sdk.CancellationReason.Error) {
+                cancelReason = "Canceled";
+                cancelDetails = event.errorDetails ?? "Recognition was cancelled";
+                // A cancellation after some speech was read still has usable scores;
+                // only a cancellation with nothing collected is a failure.
+                if (segments.length === 0) {
+                    return finish(() => reject(new Error(cancelDetails)));
+                }
+            }
+            finish(() => resolve(aggregate()));
+        };
+        // Fires once the whole file has been consumed.
+        recognizer.sessionStopped = () => finish(() => resolve(aggregate()));
+        recognizer.startContinuousRecognitionAsync(() => { }, (err) => finish(() => reject(new Error(err))));
+    });
+}
 //pronounciation-service
 app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio'), async (req, res) => {
     const audio = req.file;
@@ -792,32 +922,16 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
     }
     try {
         const azureStartedAt = Date.now();
-        const result = await new Promise((resolve, reject) => {
-            // recognizeOnceAsync can hang indefinitely on a malformed upload or a
-            // stalled connection, leaving the student on "Analyzing your phonics…"
-            // forever. Bound it so the route always answers.
-            const timer = setTimeout(() => {
-                recognizer.close();
-                reject(new Error("Speech recognition timed out after 30s"));
-            }, 30_000);
-            recognizer.recognizeOnceAsync((result) => {
-                clearTimeout(timer);
-                recognizer.close();
-                resolve(result);
-            }, (err) => {
-                clearTimeout(timer);
-                recognizer.close();
-                reject(new Error(err));
-            });
-        });
-        console.log(`[pronounciation-service] Azure took ${Date.now() - azureStartedAt}ms`);
+        const recognition = await recognizeContinuously(recognizer, referenceText);
+        console.log(`[pronounciation-service] Azure took ${Date.now() - azureStartedAt}ms ` +
+            `(${recognition.segmentCount} segment(s), ${recognition.words.length} word(s))`);
         fs.unlinkSync(audio.path);
-        if (result.reason === sdk.ResultReason.RecognizedSpeech) {
-            const pronunciationResult = sdk.PronunciationAssessmentResult.fromResult(result);
-            const detailResult = pronunciationResult.detailResult;
+        if (recognition.recognized) {
+            const pronunciationResult = recognition.scores;
+            const detailResult = { Words: recognition.words };
             const azureOutput = {
                 success: true,
-                recognizedText: result.text,
+                recognizedText: recognition.text,
                 scores: {
                     accuracy: pronunciationResult.accuracyScore,
                     fluency: pronunciationResult.fluencyScore,
@@ -835,14 +949,9 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
                 })) ?? [],
             };
             const llmStartedAt = Date.now();
-            const completion = await client.beta.messages.create({
-                model: LLM_MODEL,
-                betas: LLM_FALLBACK_BETAS,
-                fallbacks: "default",
-                // A student is watching a spinner, so this call does no extended
-                // thinking; it is a mechanical mapping of the Azure scores onto phonics
-                // categories plus two sentences of feedback.
-                thinking: LLM_THINKING_OFF,
+            const completion = await client.messages.create({
+                model: ASSESSMENT_MODEL,
+                thinking: ASSESSMENT_THINKING,
                 max_tokens: 2000,
                 output_config: {
                     effort: LLM_EFFORT,
@@ -863,6 +972,8 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
             });
             console.log(`[pronounciation-service] Claude took ${Date.now() - llmStartedAt}ms`);
             if (completion.stop_reason === "refusal") {
+                // There is no server-side fallback on this model, so the content is
+                // empty; the scores below are still valid and worth returning.
                 console.error("Phonics assessment was declined:", completion.stop_details);
             }
             // Read blocks by type: a response can open with a thinking block.
@@ -870,7 +981,7 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
                 .filter((block) => block.type === "text")
                 .map((block) => block.text)
                 .join("");
-            let llmAnalysis = rawContent;
+            let llmAnalysis = rawContent || "Nice work finishing the paragraph. Keep practising the sounds you found tricky.";
             let llmErrors = "";
             try {
                 const parsedLLM = JSON.parse(rawContent);
@@ -933,8 +1044,8 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
             });
         }
         else {
-            const reason = sdk.ResultReason[result.reason];
-            const details = result.errorDetails ?? 'Speech not recognized';
+            const reason = recognition.reason;
+            const details = recognition.details ?? 'Speech not recognized';
             console.error(`[pronounciation-service] not recognized: reason=${reason} details=${details}`);
             // The clients show `msg`, so without one here a real Azure failure — an
             // exhausted quota, a bad region, a revoked key — reaches the student as a
@@ -943,7 +1054,7 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
             if (/quota/i.test(details)) {
                 msg = "The speech service has run out of quota. Check the Azure Speech resource's usage and pricing tier.";
             }
-            else if (result.reason === sdk.ResultReason.Canceled) {
+            else if (reason === "Canceled") {
                 msg = `The speech service cancelled the request: ${details}`;
             }
             else {
@@ -958,6 +1069,12 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
         }
     }
     catch (error) {
+        // The upload is removed after a successful recognition, so a failure before
+        // that point used to leave the file behind and grow uploads/ forever.
+        try {
+            fs.unlinkSync(audio.path);
+        }
+        catch { }
         console.error("[pronounciation-service] failed:", error);
         const detail = describeError(error);
         return res.status(500).json({

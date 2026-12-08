@@ -10,6 +10,8 @@ interface RecordButtonProps {
   onComplete: (data: any) => void;
 }
 
+const MAX_RECORDING_SECONDS = 45;
+
 export function RecordButton({ referenceText, onComplete }: RecordButtonProps) {
   const { user } = useAuth();
   const [isRecording, setIsRecording] = useState(false);
@@ -24,11 +26,24 @@ export function RecordButton({ referenceText, onComplete }: RecordButtonProps) {
   const leftChannelRef = useRef<Float32Array[]>([]);
   const recordingLengthRef = useRef(0);
 
+  // Keep the latest stopRecording in a ref so the timer below can call it
+  // without restarting the interval on every render.
+  const stopRecordingRef = useRef<() => void>(() => {});
+
   useEffect(() => {
     let interval: NodeJS.Timeout;
     if (isRecording) {
       interval = setInterval(() => {
-        setRecordingTime((prev) => prev + 1);
+        setRecordingTime((prev) => {
+          const next = prev + 1;
+          // Stop on our own rather than letting a student record for minutes:
+          // the paragraph takes a few seconds to read, and a very long clip
+          // makes the upload and the analysis slow.
+          if (next >= MAX_RECORDING_SECONDS) {
+            stopRecordingRef.current();
+          }
+          return next;
+        });
       }, 1000);
     }
     return () => clearInterval(interval);
@@ -69,6 +84,10 @@ export function RecordButton({ referenceText, onComplete }: RecordButtonProps) {
       setError('Could not access microphone. Please check permissions.');
     }
   };
+
+  useEffect(() => {
+    stopRecordingRef.current = () => { void stopRecording(); };
+  });
 
   const stopRecording = async () => {
     setIsRecording(false);
