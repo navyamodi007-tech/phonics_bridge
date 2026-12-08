@@ -37,6 +37,47 @@ const LLM_FALLBACK_BETAS = [
 // service asks for is chat, short-form generation or extraction, which the
 // migration guide puts at `low`.
 const LLM_EFFORT = "low";
+// Sonnet 5.5 thinks before replying even at `low` effort, which adds seconds
+// before the first token. `between_tools` is this model's lowest thinking
+// setting (it replaces `{type: "disabled"}`, which returns a 400 here) and is
+// used on the routes where a user is watching a spinner and the work is
+// mechanical extraction rather than reasoning. It takes no other field inside
+// `thinking`, and requires effort `high` or below.
+const LLM_THINKING_OFF = { type: "between_tools" };
+// Turns a thrown value into a short, specific sentence for the client.
+// `JSON.stringify(new Error("boom"))` is "{}", so routes that put a raw error
+// object in the response body were sending the client nothing at all — which is
+// how a real failure ends up displayed as a bare "Something is up with the
+// server".
+function describeError(error) {
+    if (error instanceof Anthropic.AuthenticationError) {
+        return "Claude rejected the API key (401). Check ANTHROPIC_API_KEY.";
+    }
+    if (error instanceof Anthropic.PermissionDeniedError) {
+        return `Claude denied access to ${LLM_MODEL} (403).`;
+    }
+    if (error instanceof Anthropic.RateLimitError) {
+        return "Claude is rate limiting this key (429). Try again shortly.";
+    }
+    if (error instanceof Anthropic.APIConnectionTimeoutError) {
+        return "Claude did not respond in time.";
+    }
+    if (error instanceof Anthropic.APIConnectionError) {
+        return "Could not reach the Claude API. Check network access.";
+    }
+    if (error instanceof Anthropic.APIError) {
+        return `Claude API error ${error.status}: ${error.message}`;
+    }
+    return error?.message ?? String(error);
+}
+if (!process.env.ANTHROPIC_API_KEY) {
+    console.warn("⚠ ANTHROPIC_API_KEY is not set — every LLM route (/generate-sentence, " +
+        "/pronounciation-service, /chat, the weekly reports) will fail with a 401. " +
+        "Check it with: node test-anthropic-key.js");
+}
+if (!process.env.AZURE_KEY) {
+    console.warn("⚠ AZURE_KEY is not set — /pronounciation-service will fail.");
+}
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
 const prisma = new PrismaClient({ adapter });
 const app = express();
@@ -721,23 +762,55 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
         fs.unlinkSync(audio.path);
         return res.status(401).json({ "msg": "No reference text was provided" });
     }
-    const speechConfig = sdk.SpeechConfig.fromSubscription(process.env.AZURE_KEY || "", process.env.AZURE_REGION || "centralindia");
-    speechConfig.speechRecognitionLanguage = language || "en-US";
-    const audioConfig = sdk.AudioConfig.fromWavFileInput(fs.readFileSync(audio.path));
-    const pronunciationAssessmentConfig = new sdk.PronunciationAssessmentConfig(referenceText, sdk.PronunciationAssessmentGradingSystem.HundredMark, sdk.PronunciationAssessmentGranularity.Phoneme, true);
-    //webm
-    const recognizer = new sdk.SpeechRecognizer(speechConfig, audioConfig);
-    pronunciationAssessmentConfig.applyTo(recognizer);
+    // Fail with a clear message rather than letting the Azure SDK throw
+    // "throwIfNullOrWhitespace:subscriptionKey" from inside its constructor.
+    if (!process.env.AZURE_KEY) {
+        fs.unlinkSync(audio.path);
+        return res.status(500).json({ msg: "Speech service is not configured: AZURE_KEY is missing." });
+    }
+    let recognizer;
     try {
+        const speechConfig = sdk.SpeechConfig.fromSubscription(process.env.AZURE_KEY, process.env.AZURE_REGION || "centralindia");
+        speechConfig.speechRecognitionLanguage = language || "en-US";
+        const audioConfig = sdk.AudioConfig.fromWavFileInput(fs.readFileSync(audio.path));
+        const pronunciationAssessmentConfig = new sdk.PronunciationAssessmentConfig(referenceText, sdk.PronunciationAssessmentGradingSystem.HundredMark, sdk.PronunciationAssessmentGranularity.Phoneme, true);
+        //webm
+        recognizer = new sdk.SpeechRecognizer(speechConfig, audioConfig);
+        pronunciationAssessmentConfig.applyTo(recognizer);
+    }
+    catch (setupError) {
+        // Reading the upload or configuring the recognizer failed.
+        try {
+            fs.unlinkSync(audio.path);
+        }
+        catch { }
+        console.error("Pronunciation setup failed:", setupError);
+        return res.status(500).json({
+            msg: "Could not start the speech recognizer.",
+            error: setupError?.message ?? String(setupError),
+        });
+    }
+    try {
+        const azureStartedAt = Date.now();
         const result = await new Promise((resolve, reject) => {
+            // recognizeOnceAsync can hang indefinitely on a malformed upload or a
+            // stalled connection, leaving the student on "Analyzing your phonics…"
+            // forever. Bound it so the route always answers.
+            const timer = setTimeout(() => {
+                recognizer.close();
+                reject(new Error("Speech recognition timed out after 30s"));
+            }, 30_000);
             recognizer.recognizeOnceAsync((result) => {
+                clearTimeout(timer);
                 recognizer.close();
                 resolve(result);
             }, (err) => {
+                clearTimeout(timer);
                 recognizer.close();
                 reject(new Error(err));
             });
         });
+        console.log(`[pronounciation-service] Azure took ${Date.now() - azureStartedAt}ms`);
         fs.unlinkSync(audio.path);
         if (result.reason === sdk.ResultReason.RecognizedSpeech) {
             const pronunciationResult = sdk.PronunciationAssessmentResult.fromResult(result);
@@ -761,13 +834,16 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
                     })),
                 })) ?? [],
             };
+            const llmStartedAt = Date.now();
             const completion = await client.beta.messages.create({
                 model: LLM_MODEL,
                 betas: LLM_FALLBACK_BETAS,
                 fallbacks: "default",
-                // Thinking tokens count against max_tokens, so this is well above the
-                // size of the JSON object itself.
-                max_tokens: 8000,
+                // A student is watching a spinner, so this call does no extended
+                // thinking; it is a mechanical mapping of the Azure scores onto phonics
+                // categories plus two sentences of feedback.
+                thinking: LLM_THINKING_OFF,
+                max_tokens: 2000,
                 output_config: {
                     effort: LLM_EFFORT,
                     format: { type: "json_schema", schema: ASSESSMENT_SCHEMA },
@@ -779,7 +855,13 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
                         content: JSON.stringify(azureOutput),
                     },
                 ],
+            }, {
+                // The SDK default is 10 minutes with 2 retries. A student is waiting on
+                // this, so fail fast enough that the UI can show an error instead.
+                timeout: 30_000,
+                maxRetries: 1,
             });
+            console.log(`[pronounciation-service] Claude took ${Date.now() - llmStartedAt}ms`);
             if (completion.stop_reason === "refusal") {
                 console.error("Phonics assessment was declined:", completion.stop_details);
             }
@@ -851,16 +933,37 @@ app.post("/pronounciation-service", pronunciationLimiter, upload.single('audio')
             });
         }
         else {
+            const reason = sdk.ResultReason[result.reason];
+            const details = result.errorDetails ?? 'Speech not recognized';
+            console.error(`[pronounciation-service] not recognized: reason=${reason} details=${details}`);
+            // The clients show `msg`, so without one here a real Azure failure — an
+            // exhausted quota, a bad region, a revoked key — reaches the student as a
+            // generic "Phonics assessment failed".
+            let msg;
+            if (/quota/i.test(details)) {
+                msg = "The speech service has run out of quota. Check the Azure Speech resource's usage and pricing tier.";
+            }
+            else if (result.reason === sdk.ResultReason.Canceled) {
+                msg = `The speech service cancelled the request: ${details}`;
+            }
+            else {
+                msg = "We could not hear any speech in that recording. Try again, a little louder.";
+            }
             return res.status(422).json({
                 success: false,
-                reason: sdk.ResultReason[result.reason],
-                details: result.errorDetails ?? 'Speech not recognized',
+                msg,
+                reason,
+                details,
             });
         }
     }
     catch (error) {
-        // fs.unlinkSync(audio.path)
-        return res.status(505).json({ "msg": "Something is up with the server", error });
+        console.error("[pronounciation-service] failed:", error);
+        const detail = describeError(error);
+        return res.status(500).json({
+            msg: `Phonics assessment failed. ${detail}`,
+            error: detail,
+        });
     }
 });
 // GET /improved_words?userId=<id>
@@ -1330,7 +1433,8 @@ async function getWordImprovementTips(words) {
             model: LLM_MODEL,
             betas: LLM_FALLBACK_BETAS,
             fallbacks: "default",
-            max_tokens: 8000,
+            thinking: LLM_THINKING_OFF,
+            max_tokens: 4000,
             output_config: {
                 effort: LLM_EFFORT,
                 format: { type: "json_schema", schema: WORD_TIPS_SCHEMA },
@@ -1603,6 +1707,28 @@ app.get('/trigger-weekly-reports', bulkReportLimiter, async (req, res) => {
     catch (err) {
         return res.status(500).json({ success: false, msg: "Failed to trigger reports", error: err.message });
     }
+});
+// ── Error handling ──────────────────────────────────────────────────────────
+// Registered after every route. Express's built-in handlers answer with an HTML
+// error page, which the browser clients then fail to parse ("Unexpected token
+// '<', \"<!DOCTYPE \"... is not valid JSON"), hiding the real error. These two
+// make every response from this service JSON.
+// Unknown path or wrong method.
+app.use((req, res) => {
+    res.status(404).json({ msg: `Cannot ${req.method} ${req.path}` });
+});
+// Anything a route threw, including a rejected promise from an async handler.
+app.use((err, req, res, next) => {
+    console.error(`Unhandled error on ${req.method} ${req.path}:`, err);
+    // The streaming routes may already have sent headers and part of a body;
+    // there is nothing valid left to send, so let Express close the connection.
+    if (res.headersSent) {
+        return next(err);
+    }
+    res.status(500).json({
+        msg: "Something is up with the server",
+        error: err?.message ?? String(err),
+    });
 });
 // Schedule weekly principal reports every Monday at 6:00 AM
 cron.schedule("0 6 * * 1", async () => {

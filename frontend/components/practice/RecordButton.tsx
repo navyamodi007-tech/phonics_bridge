@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { Mic, Square } from 'lucide-react';
 import { useAuth } from '@/lib/auth-context';
-import { BASE_API_URL } from '@/lib/config';
+import { BASE_API_URL, readJson } from '@/lib/config';
 
 interface RecordButtonProps {
   referenceText: string;
@@ -131,11 +131,11 @@ export function RecordButton({ referenceText, onComplete }: RecordButtonProps) {
       });
 
       if (!response.ok) {
-        const errData = await response.json();
+        const errData = await readJson(response);
         throw new Error(errData.msg || 'Phonics assessment failed.');
       }
 
-      const apiResult = await response.json();
+      const apiResult = await readJson(response);
       onComplete(apiResult);
     } catch (err: any) {
       console.error(err);

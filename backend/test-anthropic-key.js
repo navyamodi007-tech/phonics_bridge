@@ -24,7 +24,7 @@ dotenv.config({ path: path.resolve(here, "../.env"), quiet: true });
 const MODEL = "claude-sonnet-5-5";
 
 // A key on the command line wins, so you can check a new key without editing .env.
-const apiKey = "";
+const apiKey = process.argv[2] || process.env.ANTHROPIC_API_KEY;
 
 // Never print the key itself — just enough to tell two keys apart in a log.
 const fingerprint = (key) =>
