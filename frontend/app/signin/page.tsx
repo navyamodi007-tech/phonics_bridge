@@ -2,10 +2,10 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { useAuth } from '@/lib/auth-context';
+import { useAuth, type StudentCandidate } from '@/lib/auth-context';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { AlertCircle, GraduationCap, BookOpen, Users, Sparkles } from 'lucide-react';
+import { AlertCircle, GraduationCap, BookOpen, Users, Sparkles, ArrowLeft } from 'lucide-react';
 import Link from 'next/link';
 
 
@@ -20,6 +20,9 @@ export default function SignInPage() {
   const [teacherCode, setTeacherCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  // Set when a roll number is shared by more than one child: they pick their
+  // own name before anyone is signed in.
+  const [candidates, setCandidates] = useState<StudentCandidate[] | null>(null);
 
   useEffect(() => {
     if (!isLoading && isAuthenticated && user) {
@@ -50,11 +53,30 @@ export default function SignInPage() {
           router.push('/');
         }
       } else {
-        await studentSignIn(trimmedRollNumber, trimmedTeacherCode);
+        const choices = await studentSignIn(trimmedRollNumber, trimmedTeacherCode);
+        if (choices) {
+          // Shared roll number: ask which child this is instead of guessing.
+          setCandidates(choices);
+          return;
+        }
         router.push('/');
       }
     } catch (err: any) {
       setError(err.message || 'Failed to sign in. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePickName = async (candidate: StudentCandidate) => {
+    setError('');
+    setLoading(true);
+    try {
+      await studentSignIn(rollNumber.trim(), teacherCode.trim(), candidate.id);
+      router.push('/');
+    } catch (err: any) {
+      setError(err.message || 'Failed to sign in. Please try again.');
+      setCandidates(null);
     } finally {
       setLoading(false);
     }
@@ -150,6 +172,63 @@ export default function SignInPage() {
           </div>
 
           {/* ── Form ── */}
+          {candidates ? (
+            <div className="space-y-4">
+              {error && (
+                <div
+                  className="flex items-center gap-2 p-3 rounded-2xl text-sm animate-fade-in"
+                  style={{ background: '#fff1f2', border: '1px solid #fecdd3', color: '#e11d48' }}
+                >
+                  <AlertCircle className="h-4 w-4 flex-shrink-0" />
+                  <span style={{ fontFamily: 'Inter, sans-serif' }}>{error}</span>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <p
+                  className="text-base font-bold"
+                  style={{ color: '#1f2937', fontFamily: 'Outfit, sans-serif' }}
+                >
+                  Which one is you?
+                </p>
+                <p className="text-sm" style={{ color: '#6b7280', fontFamily: 'Inter, sans-serif' }}>
+                  More than one child uses roll number {rollNumber.trim()}. Tap your name.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                {candidates.map((candidate) => (
+                  <button
+                    key={candidate.id}
+                    type="button"
+                    onClick={() => handlePickName(candidate)}
+                    disabled={loading}
+                    className="w-full text-left px-4 py-3 rounded-2xl transition-colors disabled:opacity-60"
+                    style={{
+                      background: '#f9fafb',
+                      border: '1px solid #e5e7eb',
+                      color: '#1f2937',
+                      fontFamily: 'Outfit, sans-serif',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {candidate.name}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => { setCandidates(null); setError(''); }}
+                disabled={loading}
+                className="flex items-center gap-1.5 text-sm font-semibold disabled:opacity-60"
+                style={{ color: '#0d9488', fontFamily: 'Inter, sans-serif' }}
+              >
+                <ArrowLeft className="h-4 w-4" />
+                My name is not here
+              </button>
+            </div>
+          ) : (
           <form id="signin-form" onSubmit={handleSignIn} className="space-y-4">
             {error && (
               <div
@@ -251,6 +330,7 @@ export default function SignInPage() {
               {loading ? 'Signing in...' : 'Sign In'}
             </Button>
           </form>
+          )}
 
           <div className="mt-6 text-center text-sm" style={{ fontFamily: 'Inter, sans-serif' }}>
             <span style={{ color: '#9ca3af' }}>Don&apos;t have an account? </span>

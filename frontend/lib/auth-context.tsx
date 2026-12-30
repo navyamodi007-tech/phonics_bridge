@@ -4,10 +4,20 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, AuthState, UserRole } from './types';
 import { BASE_API_URL } from './config';
 
+// One actual child on a roll number that several children share.
+export interface StudentCandidate {
+  id: string;
+  name: string;
+}
+
 interface AuthContextType extends AuthState {
   signUp: (email: string, password: string, role: UserRole, extraData?: any) => Promise<void>;
   signIn: (email: string, password: string, teacher?: boolean) => Promise<void>;
-  studentSignIn: (rollNumber: string, teacherCode: string) => Promise<void>;
+  studentSignIn: (
+    rollNumber: string,
+    teacherCode: string,
+    studentId?: string,
+  ) => Promise<StudentCandidate[] | null>;
   signOut: () => void;
 }
 
@@ -242,9 +252,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const studentSignIn = async (rollNumber: string, teacherCode: string) => {
+  const studentSignIn = async (
+    rollNumber: string,
+    teacherCode: string,
+    studentId?: string,
+  ): Promise<StudentCandidate[] | null> => {
     try {
-      const response = await fetch(`${BASE_API_URL}/find-student?rollNumber=${encodeURIComponent(rollNumber)}&teacherCode=${encodeURIComponent(teacherCode)}`, {
+      const query = new URLSearchParams({ rollNumber, teacherCode });
+      // Sent on the second call, after the child has picked their name.
+      if (studentId) query.set('studentId', studentId);
+      const response = await fetch(`${BASE_API_URL}/find-student?${query.toString()}`, {
         method: 'GET',
       });
 
@@ -254,6 +271,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       const data = await response.json();
+
+      // Roll numbers are shared by different children in these classes, so the
+      // server hands back the names on this one rather than guessing. Nobody is
+      // signed in until one of them is chosen.
+      if (data.ambiguous && Array.isArray(data.candidates)) {
+        return data.candidates as StudentCandidate[];
+      }
 
       let practiceStreak = 0;
       let totalPracticeDays = 0;
@@ -293,6 +317,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isLoading: false,
         isAuthenticated: true,
       });
+      return null;
     } catch (error) {
       console.error('Student sign in error:', error);
       throw error;

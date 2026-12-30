@@ -1,0 +1,4 @@
+
+# Data exports: contain student names, keep them out of the repo
+exports/
+backend/merge-journal-*.json

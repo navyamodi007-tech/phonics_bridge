@@ -8,6 +8,7 @@ import * as sdk from 'microsoft-cognitiveservices-speech-sdk';
 import cron from 'node-cron'
 import nodemailer from "nodemailer";
 import fs from 'fs';
+import { randomUUID } from 'crypto';
 import Anthropic from "@anthropic-ai/sdk";
 import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import multer from "multer";
@@ -130,7 +131,10 @@ const storage = multer.diskStorage({
         cb(null, UPLOAD_DIR);
     },
     filename: (req, file, cb) => {
-        cb(null, file.originalname);
+        // Never trust the client's filename: it is identical for every student,
+        // and a caller could otherwise aim the write at another path entirely.
+        const ext = path.extname(file.originalname || "").slice(0, 10) || ".wav";
+        cb(null, `${Date.now()}-${randomUUID()}${ext}`);
     },
 });
 const upload = multer({ storage });
@@ -342,58 +346,181 @@ app.post('/student-register', async (req: Request, res: Response): Promise<any> 
       return res.status(400).json({ msg: "Invalid teacher code. Teacher not found." });
     }
 
-    const student = await prisma.student.create({
-      data: {
-        name,
-        roll_number: roleNumber || "",
-        code: teacherCode
-      }
-    });
+    // Registration used to create a record unconditionally, so a child who
+    // signed up again — new device, cleared browser storage, or simply typing
+    // their name a second time — got a second record with a new id. Their
+    // earlier practice stayed on the old record, and the teacher's dashboard,
+    // which lists records rather than children, showed only part of their work.
+    const trimmedName = String(name).trim();
+    const trimmedRoll = String(roleNumber || "").trim();
 
-    return res.status(200).json({
-      id: student.id,
-      name: student.name,
-      role_number: student.roll_number,
-      teacher_code: student.code,
-      msg: "Student registered successfully"
-    });
-  } catch (error) {
-    return res.status(500).json({ msg: "Something went wrong during student registration", error });
-  }
-});
+    let student = null;
+    let reused = false;
 
-app.get('/find-student', async (req: Request, res: Response): Promise<any> => {
-  const rollNumber = req.query.rollNumber as string;
-  const teacherCode = req.query.teacherCode as string;
-
-  if (!rollNumber || !teacherCode) {
-    return res.status(400).json({ msg: "rollNumber and teacherCode query params are required" });
-  }
-  try {
-    const student = await prisma.student.findFirst({
+    // Match on name AND roll number together, never the roll number alone.
+    // Roll numbers are not unique in this data: 400 of the 657 class-and-roll
+    // combinations in use are shared by more than one child, so a roll-only
+    // match would hand a child another child's record and merge two children's
+    // practice — worse than leaving a duplicate in place.
+    const sameName = await prisma.student.findMany({
       where: {
-        roll_number: {
-          equals: rollNumber,
-          mode: 'insensitive'
-        },
-        code: teacherCode
-      }
+        code: teacherCode,
+        name: { equals: trimmedName, mode: "insensitive" },
+      },
+      // Several duplicates are empty records sitting beside the one that holds
+      // the child's real practice, so prefer the record with the most on it.
+      // Oldest first as a tie-break, so repeat sign-ins are stable.
+      orderBy: [{ assessment: { _count: "desc" } }, { time_created: "asc" }],
     });
 
+    if (trimmedRoll) {
+      student = sameName.find((c) => c.roll_number.trim().toLowerCase() === trimmedRoll.toLowerCase()) ?? null;
+    }
+
+    // Same name, no roll number recorded yet: the same child coming back before
+    // roll numbers were collected. Only when there is exactly one such record,
+    // because two children in one class really can share a first name.
     if (!student) {
-      return res.status(404).json({ msg: "Student not found. Please check your roll number and teacher code." });
+      const unrolled = sameName.filter((c) => !c.roll_number.trim());
+      if (unrolled.length === 1) {
+        student = unrolled[0]!;
+      }
+    }
+
+    if (student) {
+      reused = true;
+      // Fill in details this registration supplies and the record is missing,
+      // so the next sign-in can match on the roll number directly.
+      const updates: { name?: string; roll_number?: string } = {};
+      if (trimmedRoll && !student.roll_number.trim()) updates.roll_number = trimmedRoll;
+      if (trimmedName && student.name.trim() !== trimmedName) updates.name = trimmedName;
+      if (Object.keys(updates).length > 0) {
+        student = await prisma.student.update({ where: { id: student.id }, data: updates });
+      }
+    } else {
+      student = await prisma.student.create({
+        data: {
+          name: trimmedName,
+          roll_number: trimmedRoll,
+          code: teacherCode
+        }
+      });
     }
 
     return res.status(200).json({
       id: student.id,
       name: student.name,
       role_number: student.roll_number,
-      teacher_code: student.code
+      teacher_code: student.code,
+      existing: reused,
+      msg: reused
+        ? "Welcome back — continuing your existing practice record."
+        : "Student registered successfully"
     });
   } catch (error) {
-    return res.status(500).json({ msg: "Something went wrong", error });
+    return res.status(500).json({ msg: "Something went wrong during student registration", error });
   }
 });
+
+// Signing in used to match on roll number and class code alone and take the
+// first row back. Roll numbers are not unique here — in every class about 30 of
+// the ~40 numbers in use are shared by different children — so a child was
+// regularly handed a classmate's record, and their practice was then written
+// against that classmate. Where a roll number is shared, this now returns the
+// names on it so the child can say which one they are.
+app.get('/find-student', async (req: Request, res: Response): Promise<any> => {
+  const rollNumber = req.query.rollNumber as string;
+  const teacherCode = req.query.teacherCode as string;
+  // Set on the second call, once the child has picked their name.
+  const studentId = req.query.studentId as string;
+
+  if (!rollNumber || !teacherCode) {
+    return res.status(400).json({ msg: "rollNumber and teacherCode query params are required" });
+  }
+  try {
+    const matches = await prisma.student.findMany({
+      where: {
+        roll_number: { equals: rollNumber.trim(), mode: 'insensitive' },
+        code: teacherCode
+      },
+      // Most practice first, oldest as a tie-break, so the record holding a
+      // child's history wins over the empty duplicates beside it.
+      orderBy: [{ assessment: { _count: "desc" } }, { time_created: "asc" }],
+    });
+
+    if (matches.length === 0) {
+      return res.status(404).json({ msg: "Student not found. Please check your roll number and teacher code." });
+    }
+
+    // Several records under one name are that child registering more than once,
+    // so collapse them to one entry and keep the record their practice is on.
+    // What is left is one entry per actual child.
+    const byName = new Map<string, typeof matches[number]>();
+    for (const m of matches) {
+      const key = m.name.trim().toLowerCase().replace(/\s+/g, " ");
+      if (!byName.has(key)) byName.set(key, m);
+    }
+    const candidates = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+
+    const respond = (student: typeof matches[number]) => res.status(200).json({
+      id: student.id,
+      name: student.name,
+      role_number: student.roll_number,
+      teacher_code: student.code
+    });
+
+    if (studentId) {
+      // Only accept a choice that really is on this roll number in this class,
+      // so a guessed id cannot be used to sign in as some other child.
+      const chosen = matches.find((m) => m.id === studentId);
+      if (!chosen) {
+        return res.status(404).json({ msg: "That name is not on this roll number. Please try again." });
+      }
+      return respond(chosen);
+    }
+
+    if (candidates.length > 1) {
+      return res.status(200).json({
+        ambiguous: true,
+        msg: "More than one child uses this roll number. Please choose your name.",
+        candidates: candidates.map((c) => ({ id: c.id, name: c.name })),
+      });
+    }
+
+    return respond(candidates[0]!);
+  } catch (error) {
+    return res.status(500).json({ msg: "Something went wrong", error: describeError(error) });
+  }
+});
+// A practice session is three paragraphs, and each paragraph is stored as its
+// own assessment row, so a plain row count is a paragraph count — it reported
+// roughly three times the sessions actually sat. There is no session id on the
+// rows, so sessions are reconstructed from the gap between them: readings in
+// the same sitting are minutes apart, a new sitting is hours or days later.
+const SESSION_GAP_MS = 30 * 60 * 1000;
+
+function countPracticeSessions(rows: Array<{ time_created: Date }>): number {
+  if (rows.length === 0) return 0;
+  const times = rows
+    .map((r) => new Date(r.time_created).getTime())
+    .sort((a, b) => a - b);
+  let sessions = 1;
+  for (let i = 1; i < times.length; i++) {
+    if (times[i]! - times[i - 1]! > SESSION_GAP_MS) sessions++;
+  }
+  return sessions;
+}
+
+// Practice days were bucketed by UTC date. The school is in India (UTC+5:30),
+// so anything practised before 05:30 local time counted against the previous
+// day, splitting one day's work across two and losing streaks.
+const REPORTING_TZ_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+function localDayKey(when: Date | string): string {
+  return new Date(new Date(when).getTime() + REPORTING_TZ_OFFSET_MS)
+    .toISOString()
+    .split("T")[0]!;
+}
 
 app.get('/teacher-students', async (req: Request, res: Response): Promise<any> => {
   const userId = req.query.userId as string;
@@ -419,16 +546,18 @@ app.get('/teacher-students', async (req: Request, res: Response): Promise<any> =
     });
 
     const result = students.map((s: any) => {
-      const sessionCount = s.assessment.length;
-      const lastSessionTime = sessionCount > 0 ? s.assessment[0].time_created : null;
+      const paragraphCount = s.assessment.length;
+      const sessionCount = countPracticeSessions(s.assessment);
+      const lastSessionTime = paragraphCount > 0 ? s.assessment[0].time_created : null;
       return {
         id: s.id,
         name: s.name,
         roleNumber: s.roll_number,
         teacherId: s.code,
         practiceStreak: 0,
-        totalPracticeDays: new Set(s.assessment.map((a: any) => a.time_created.toISOString().split('T')[0])).size,
+        totalPracticeDays: new Set(s.assessment.map((a: any) => localDayKey(a.time_created))).size,
         totalPracticeSessions: sessionCount,
+        totalParagraphsRead: paragraphCount,
         lastSessionTime,
         createdAt: s.time_created.toISOString()
       };
@@ -1031,9 +1160,10 @@ app.post("/pronounciation-service",pronunciationLimiter,upload.single('audio'),a
     // Reading the upload or configuring the recognizer failed.
     try { fs.unlinkSync(audio.path) } catch {}
     console.error("Pronunciation setup failed:", setupError);
+    const detail = describeError(setupError);
     return res.status(500).json({
-      msg: "Could not start the speech recognizer.",
-      error: setupError?.message ?? String(setupError),
+      msg: `Could not start the speech recognizer. ${detail}`,
+      error: detail,
     })
   }
 
@@ -1337,7 +1467,8 @@ app.get("/analytics", async (req: Request, res: Response): Promise<any> => {
       pronunciation: a.pronunciation ?? 0,
     }));
 
-    const total_sessions = assessments.length;
+    const total_paragraphs = assessments.length;
+    const total_sessions = countPracticeSessions(assessments);
 
     // Aggregate averages
     const sum = assessments.reduce(
@@ -1350,24 +1481,25 @@ app.get("/analytics", async (req: Request, res: Response): Promise<any> => {
       { accuracy: 0, fluency: 0, completeness: 0, pronunciation: 0 }
     );
 
+    // Averaged over paragraphs: every reading is one scored data point.
     const average_scores = {
-      accuracy: Math.round((sum.accuracy / total_sessions) * 10) / 10,
-      fluency: Math.round((sum.fluency / total_sessions) * 10) / 10,
-      completeness: Math.round((sum.completeness / total_sessions) * 10) / 10,
-      pronunciation: Math.round((sum.pronunciation / total_sessions) * 10) / 10,
+      accuracy: Math.round((sum.accuracy / total_paragraphs) * 10) / 10,
+      fluency: Math.round((sum.fluency / total_paragraphs) * 10) / 10,
+      completeness: Math.round((sum.completeness / total_paragraphs) * 10) / 10,
+      pronunciation: Math.round((sum.pronunciation / total_paragraphs) * 10) / 10,
     };
 
     // Unique practice days
-    const uniqueDays = new Set(
-      assessments.map((a) => new Date(a.time_created).toISOString().split("T")[0])
-    );
+    const uniqueDays = new Set(assessments.map((a) => localDayKey(a.time_created)));
     const total_practice_days = uniqueDays.size;
 
     // Current streak — count consecutive days up to today
     const sortedDays = Array.from(uniqueDays).sort();
     let streak = 0;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Both sides must be on the same basis: the day keys are local (IST) dates
+    // parsed as UTC midnight, so "today" is derived the same way rather than
+    // from the server's own clock, which may be in another zone.
+    const today = new Date(localDayKey(new Date()));
 
     for (let i = sortedDays.length - 1; i >= 0; i--) {
       const day = new Date(sortedDays[i]!);
@@ -1413,6 +1545,7 @@ app.get("/analytics", async (req: Request, res: Response): Promise<any> => {
 
     return res.status(200).json({
       total_sessions,
+      total_paragraphs,
       total_practice_days,
       streak,
       average_scores,
